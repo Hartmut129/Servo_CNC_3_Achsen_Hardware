@@ -1,0 +1,644 @@
+% DigitalReadOut class description
+% build: pdflatex DigitalReadOut.tex (twice for the table of contents)
+\documentclass[a4paper,10pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[scaled=0.92]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage[margin=2cm]{geometry}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,shapes.misc,arrows.meta,positioning,calc,fit,backgrounds,decorations.pathreplacing}
+\usepackage{booktabs,tabularx,array,xcolor,enumitem,float,caption,fancyhdr,titlesec}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{procfill}{HTML}{EAF1FB}
+\definecolor{decfill}{HTML}{FFF4D6}
+\definecolor{termfill}{HTML}{E3F4E1}
+\definecolor{hwfill}{HTML}{F2F2F2}
+\definecolor{isrfill}{HTML}{FBE9E7}
+\definecolor{samplered}{HTML}{C0392B}
+
+\titleformat{\section}{\Large\bfseries\color{accent}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries\color{accent}}{\thesubsection}{0.6em}{}
+\captionsetup{font=small,labelfont={bf,color=accent}}
+\setlist{itemsep=1pt,topsep=3pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small DigitalReadOut -- caliper reader}
+\rhead{\small Servo\_CNC\_3\_Achsen\_446}
+\cfoot{\small \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+% ---------- flowchart styles ----------
+\tikzset{
+  base/.style={draw, thick, align=center, font=\small, inner sep=4pt},
+  term/.style={base, rounded rectangle, fill=termfill, minimum height=7mm, text width=#1},
+  term/.default=3.6cm,
+  proc/.style={base, rectangle, fill=procfill, minimum height=8mm, text width=#1},
+  proc/.default=4.2cm,
+  dec/.style={base, diamond, aspect=2.3, fill=decfill, inner sep=1pt, text width=#1},
+  dec/.default=2.9cm,
+  sub/.style={base, rectangle, fill=procfill, minimum height=8mm, text width=#1,
+              double, double distance=1.2pt},
+  sub/.default=3.4cm,
+  flow/.style={-{Stealth[length=2.6mm]}, thick},
+  lbl/.style={font=\footnotesize\itshape, inner sep=2pt},
+  module/.style={base, rounded corners=3pt, fill=#1, text width=4.3cm, minimum height=9mm},
+  group/.style={draw=accent, dashed, rounded corners=6pt, inner sep=7pt},
+  grouplabel/.style={font=\small\bfseries\color{accent}, anchor=south west},
+}
+
+\begin{document}
+
+% ================================================================= title
+\begin{center}
+  {\LARGE\bfseries\color{accent} DigitalReadOut}\\[4pt]
+  {\large Reading digital calipers on the STM32F446}\\[8pt]
+  {\small Class \code{DigitalReadOut} --- \code{Core/Inc/digital\_read\_out.hpp},
+  \code{Core/Src/digital\_read\_out.cpp}\\ Servo CNC 3 axes, November 2026}
+\end{center}
+\vspace{4pt}
+\tableofcontents
+\vspace{6pt}
+
+% ================================================================= 1
+\section{Purpose}
+
+\code{DigitalReadOut} reads the position of a digital caliper or linear scale. Up to
+three of them, one per CNC axis (X, Y, Z), are connected to the controller. The
+scale sends its clock and data lines at about 1.5\,V. Op amps (LM324) shift them to
+3.3\,V for the MCU.
+
+The class:
+\begin{itemize}
+  \item receives the frames with interrupts only. The main loop just reads finished
+        results, and nothing runs between frames.
+  \item samples each data bit with a hardware timer (TIM5) at 50\,\% of the clock
+        pulse. The pulse length is measured again at the start of every frame, so
+        calipers with different or drifting clock rates are handled.
+  \item measures the clock frequency, the pulse length, the transmission (frame)
+        duration and the idle duration between frames.
+  \item decodes the common caliper protocols: 24 bit (default), 48 bit and Mitutoyo
+        Digimatic. It can also detect the protocol from the number of bits per frame.
+\end{itemize}
+
+% ================================================================= 2
+\section{Hardware and MCU resources}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.95\linewidth}{!}{%
+\begin{tikzpicture}[node distance=8mm and 14mm]
+  \node[module=hwfill] (cal) {Digital caliper\\ \footnotesize CLK, DATA $\approx$ 1.5\,V};
+  \node[module=hwfill, right=of cal] (lm) {LM324 op amps\\ \footnotesize level shift to 3.3\,V\\ \footnotesize (may invert)};
+  \node[module=procfill, right=of lm, text width=5.2cm] (mcu) {STM32F446\\
+     \footnotesize DATA $\rightarrow$ GPIO input (IDR read)\\
+     \footnotesize CLK $\rightarrow$ GPIO + EXTI line\\
+     \footnotesize TIM5 CCx: sample / idle timing};
+  \draw[flow] ($(cal.east)+(0,0.15)$) -- node[lbl,above]{CLK} ($(lm.west)+(0,0.15)$);
+  \draw[flow] ($(cal.east)+(0,-0.15)$) -- node[lbl,below]{DATA} ($(lm.west)+(0,-0.15)$);
+  \draw[flow] ($(lm.east)+(0,0.15)$) -- node[lbl,above]{CLK} ($(mcu.west)+(0,0.15)$);
+  \draw[flow] ($(lm.east)+(0,-0.15)$) -- node[lbl,below]{DATA} ($(mcu.west)+(0,-0.15)$);
+  \node[font=\footnotesize, below=1mm of lm] {$\times$ 3 (X, Y, Z)};
+\end{tikzpicture}}
+\caption{Signal path of one read out.}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}llllll@{}}
+\toprule
+Object & Data pin & Clock pin & EXTI line / IRQ & TIM5 channel & Axis \\
+\midrule
+\code{readout1} & PB4 (\code{DRO\_1\_D}) & PB5 (\code{DRO\_1\_CL}) & 5 / \code{EXTI9\_5\_IRQn} & CC1 & X \\
+\code{readout2} & PB6 (\code{DRO\_2\_D}) & PB7 (\code{DRO\_2\_CL}) & 7 / \code{EXTI9\_5\_IRQn} & CC2 & Y \\
+\code{readout3} & PB8 (\code{DRO\_3\_D}) & PB9 (\code{DRO\_3\_CL}) & 9 / \code{EXTI9\_5\_IRQn} & CC3 & Z \\
+\bottomrule
+\end{tabular}
+\caption{Pins and channels as used in \code{main.cpp}. The TIM5 channel is assigned in
+construction order.}
+\end{table}
+
+\paragraph{TIM5} is a 32-bit general purpose timer on APB1 (90\,MHz timer clock).
+\code{startTimer()} sets it up as a free running counter at 10\,MHz (0.1\,\textmu s
+resolution, wraps after 429\,s). The compare channels run in \emph{frozen} mode: a
+match only raises the interrupt flag, and no pin is used. Each read out owns one
+channel and uses it for two jobs in turn: the \emph{sample point} of the current bit,
+and the \emph{idle timeout} that marks the end of a frame. TIM5 is configured in this
+class, not in CubeMX, and \code{TIM5\_IRQHandler()} is defined in
+\code{digital\_read\_out.cpp}.
+
+% ================================================================= 3
+\section{Interaction with other modules}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=7mm and 12mm]
+  % hardware column
+  \node[module=hwfill] (gpio) {GPIO PB4 \dots PB9\\ \footnotesize clock + data levels};
+  \node[module=hwfill, below=of gpio] (exti) {EXTI lines 5, 7, 9\\ \footnotesize RTSR / FTSR edge select};
+  \node[module=hwfill, below=of exti] (tim) {TIM5 counter\\ \footnotesize CNT, CCR1 \dots CCR3, SR, DIER};
+  \node[module=hwfill, below=of tim] (tick) {SysTick\\ \footnotesize \code{HAL\_GetTick()}};
+
+  % interrupt layer
+  \node[module=isrfill, right=of exti, yshift=8mm] (it) {\code{stm32f4xx\_it.c}\\ \code{EXTI9\_5\_IRQHandler()}};
+  \node[module=isrfill, below=of it] (hal) {HAL\\ \code{HAL\_GPIO\_EXTI\_IRQHandler()}};
+  \node[module=isrfill, below=of hal] (cb) {\code{main.cpp}\\ \code{HAL\_GPIO\_EXTI\_Callback(pin)}};
+  \node[module=isrfill, below=of cb] (t5) {\code{digital\_read\_out.cpp}\\ \code{TIM5\_IRQHandler()} $\rightarrow$ \code{timerIrq()}};
+
+  % object
+  \node[module=procfill, right=of hal, yshift=-6mm, text width=5.0cm, minimum height=4.2cm] (obj) {};
+  \node[font=\small\bfseries, anchor=north] at (obj.north) {\code{DigitalReadOut} ($\times$3)};
+  \node[proc=4.2cm, below=7mm of obj.north] (isr) {\code{isrHandler()}\\ \footnotesize time stamp, measure, schedule};
+  \node[proc=4.2cm, below=3mm of isr] (th) {\code{timerHandler()}\\ \footnotesize \code{sampleBit()} / \code{endFrame()}};
+  \node[proc=4.2cm, below=3mm of th] (dec) {\code{decode()}\\ \footnotesize \code{position\_nm}, counters};
+
+  % main
+  \node[module=termfill, above=of obj, yshift=10mm, text width=5.0cm] (main) {\code{main()}\\ \footnotesize global constructors, \code{readoutN.begin()}};
+  \node[module=termfill, below=of obj, yshift=-4mm, text width=5.0cm] (loop) {main loop / menu\\ \footnotesize \code{getPositionUm()}, \code{isConnected()}, \code{setZero()}};
+
+  % arrows
+  \draw[flow] (gpio) -- (exti);
+  \draw[flow] (exti.east) -- ++(0.5,0) |- node[lbl,above, pos=0.75]{IRQ} (it.west);
+  \draw[flow] (it) -- (hal);
+  \draw[flow] (hal) -- (cb);
+  \draw[flow] (cb.east) -- ++(0.4,0) |- node[lbl,above,pos=0.8]{pin} (isr.west);
+  \draw[flow] (tim.east) -- ++(0.5,0) |- node[lbl,above,pos=0.75]{CCxIF} (t5.west);
+  \draw[flow] (t5.east) -- node[lbl,below]{ch.\ $i$} ++(0.7,0) |- (th.west);
+  \draw[flow] (th) -- (dec);
+  \draw[flow, dashed] (isr.east) -- ++(0.6,0) node[lbl,right, align=left]{read CNT,\\ write CCRx,\\ DIER, EGR,\\ EXTI FTSR/RTSR};
+  \draw[flow, dashed] (th.east) -- ++(0.6,0) node[lbl,right, align=left]{read data\\ pin IDR};
+  \draw[flow, dashed] (dec.east) -- ++(0.6,0) node[lbl,right]{\code{HAL\_GetTick()}};
+  \draw[flow] (main) -- node[lbl,right, align=left]{configure GPIO, EXTI,\\ NVIC, TIM5} (obj.north);
+  \draw[flow] (obj.south) -- node[lbl,right]{getters (32 bit, atomic)} (loop.north);
+\end{tikzpicture}}
+\caption{Modules involved. Red: interrupt context, blue: class methods, green: thread
+(main) context, grey: hardware.}
+\label{fig:modules}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{Construction} (global objects in \code{main.cpp}, before \code{HAL\_Init()}):
+        stores the pins, the protocol and the polarity, takes the next free TIM5 channel,
+        and selects which EXTI trigger register means pulse start and which means pulse
+        end. There is no hardware access at this point.
+  \item \textbf{\code{begin()}} (after \code{MX\_GPIO\_Init()}): sets up the pins, the EXTI
+        start edge and the NVIC. The first call also starts TIM5.
+  \item \textbf{Clock edges} go through the CubeMX handler \code{EXTI9\_5\_IRQHandler()} and
+        HAL to \code{HAL\_GPIO\_EXTI\_Callback()} in \code{main.cpp}, which calls
+        \code{readoutN.isrHandler()} for the pin.
+  \item \textbf{Timer events}: \code{TIM5\_IRQHandler()} calls the static
+        \code{timerIrq()}, which passes every pending compare flag to the read out that
+        owns the channel.
+  \item \textbf{Results} are 32-bit values written only by the interrupts. The main loop
+        reads them with the getters and needs no locking.
+\end{itemize}
+
+% ================================================================= 4
+\section{Timing concept}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[x=1cm,y=1cm, >=Stealth]
+  \def\lo{3.0} \def\hi{3.8}
+  \def\dlo{1.7} \def\dhi{2.3}
+  % row labels
+  \node[anchor=east, font=\small\bfseries] at (-0.1,3.4) {CLK (MCU)};
+  \node[anchor=east, font=\small\bfseries] at (-0.1,2.0) {DATA};
+  % clock waveform: pulses at 1, 2.6, 4.2, 5.8 (high 0.8), break, last at 8.4, next frame 16
+  \draw[very thick, accent]
+     (0,\lo) -- (1,\lo) -- (1,\hi) -- (1.8,\hi) -- (1.8,\lo)
+     -- (2.6,\lo) -- (2.6,\hi) -- (3.4,\hi) -- (3.4,\lo)
+     -- (4.2,\lo) -- (4.2,\hi) -- (5.0,\hi) -- (5.0,\lo)
+     -- (5.8,\lo) -- (5.8,\hi) -- (6.6,\hi) -- (6.6,\lo) -- (6.9,\lo);
+  \draw[very thick, accent] (7.6,\lo) -- (8.4,\lo) -- (8.4,\hi) -- (9.2,\hi) -- (9.2,\lo) -- (12.2,\lo);
+  \draw[very thick, accent] (12.9,\lo) -- (16,\lo) -- (16,\hi) -- (16.8,\hi) -- (16.8,\lo) -- (17.3,\lo);
+  % breaks
+  \foreach \x in {7.25, 12.55} {
+    \draw[thick] (\x-0.25,\lo-0.15) -- (\x-0.05,\lo+0.15);
+    \draw[thick] (\x+0.05,\lo-0.15) -- (\x+0.25,\lo+0.15);
+    \draw[thick] (\x-0.25,\dlo-0.15) -- (\x-0.05,\dhi+0.15);
+    \draw[thick] (\x+0.05,\dlo-0.15) -- (\x+0.25,\dhi+0.15);
+  }
+  % data bus: transitions at pulse start edges
+  \foreach \a/\b/\t in {1/2.6/b0, 2.6/4.2/b1, 4.2/5.8/b2, 5.8/6.9/b3, 8.4/12.2/b23} {
+     \draw[thick] (\a,\dlo) -- (\a+0.12,\dhi) -- (\b,\dhi);
+     \draw[thick] (\a,\dhi) -- (\a+0.12,\dlo) -- (\b,\dlo);
+     \node[font=\footnotesize] at ({(\a+\b)/2+0.06},2.0) {\t};
+  }
+  \draw[thick] (7.6,\dhi) -- (8.4,\dhi); \draw[thick] (7.6,\dlo) -- (8.4,\dlo);
+  \draw[thick] (0,2.0) -- (1,2.0);
+  \draw[thick] (12.9,2.0) -- (16,2.0);
+  \draw[thick] (16,\dlo) -- (16.12,\dhi) -- (17.3,\dhi); \draw[thick] (16,\dhi) -- (16.12,\dlo) -- (17.3,\dlo);
+  % sample points at 50 %
+  \foreach \s in {1.4, 3.0, 4.6, 6.2, 8.8, 16.4} {
+     \draw[samplered, densely dashed] (\s,\hi+0.1) -- (\s,\dlo-0.1);
+     \fill[samplered] (\s,2.0) circle (2.2pt);
+  }
+  % EXTI marks
+  \foreach \e in {1, 2.6, 4.2, 5.8, 8.4, 16} { \draw[->, thick] (\e,4.55) -- (\e,3.9); }
+  \draw[->, thick, densely dotted] (1.8,4.55) -- (1.8,3.9);
+  \node[font=\footnotesize, anchor=south] at (1,4.55) {EXTI start};
+  \node[font=\footnotesize, anchor=west, align=left] at (3.3,4.75) {end edge interrupt\\[-2pt] (1st pulse only)};
+  \draw[densely dotted] (1.8,4.6) -- (3.3,4.75);
+  % measurements
+  \draw[<->] (1,6.25) -- node[above, font=\footnotesize]{\code{period\_ticks}} (2.6,6.25);
+  \draw[dotted] (2.6,6.25) -- (2.6,5.45);
+  \draw[<->] (1,5.55) -- (1.8,5.55);
+  \node[font=\footnotesize, anchor=east] at (0.95,5.55) {\code{pulse\_ticks}};
+  \draw[dotted] (1.8,5.55) -- (1.8,4.6);
+  \draw[dotted] (1,6.25) -- (1,4.95);
+  \node[font=\footnotesize, samplered, anchor=west] at (6.95,5.0) {sample at \code{pulse\_start + pulse\_ticks/2}};
+  \draw[samplered, densely dotted] (8.8,4.8) -- (8.8,3.9);
+  % frame / idle
+  \draw[<->] (1,0.95) -- node[below, font=\footnotesize]{\code{frame\_ticks} (transmission duration)} (9.2,0.95);
+  \draw[<->] (9.2,0.25) -- node[below, font=\footnotesize]{\code{idle\_ticks} (idle duration)} (16,0.25);
+  \draw[<->, samplered] (8.4,4.25) ++(0,0) ;
+  \draw[<->] (8.4,1.4) -- node[below, font=\footnotesize, align=center]{idle timeout\\ 10 $\times$ period} (13.6,1.4);
+  \draw[thick, samplered] (13.6,1.2) -- (13.6,3.9);
+  \node[font=\footnotesize\bfseries, samplered, anchor=south] at (13.6,3.9) {\code{endFrame()}};
+  \draw[dotted] (9.2,0.1) -- (9.2,3.0);
+  \draw[dotted] (1,0.8) -- (1,3.0);
+  \draw[dotted] (16,0.1) -- (16,3.0);
+\end{tikzpicture}}
+\caption{One frame as the MCU sees it (\code{invert\_clock = false}). The blue clock
+pulses are time stamped by EXTI. Red marks are the TIM5 compare events: data samples
+at 50\,\% of the pulse, and the idle timeout that ends the frame.}
+\label{fig:timing}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{Frame start.} A start edge while \code{receiving} is false begins a new
+        frame. The idle duration since the end of the previous frame is stored, and the
+        end-edge trigger is enabled for this first pulse only.
+  \item \textbf{Measurement.} The end edge of the first pulse gives
+        \code{pulse\_ticks}. The second start edge gives \code{period\_ticks}, and from
+        it the idle timeout: 10 periods, limited to 100\,\textmu s \dots 5\,ms. After
+        that only start edges cause interrupts.
+  \item \textbf{Sampling.} Every start edge schedules the compare channel at
+        \code{pulse\_start + pulse\_ticks/2}, the middle of the pulse. For the first
+        pulse the value measured in the previous frame is used. If the first pulse is
+        shorter than that estimate, the bit is read at the end edge instead.
+  \item \textbf{Frame end.} After each sample the channel is set to the idle timeout. A
+        new start edge sets it back to the next sample point. If the timeout fires,
+        no pulse came for 10 periods: the frame is complete and is decoded.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=10mm and 26mm, state/.style={base, circle, fill=procfill, minimum size=19mm, text width=17mm}]
+  \node[state, fill=termfill] (none) {\code{JOB\_}\\\code{NONE}};
+  \node[state, right=of none] (sample) {\code{JOB\_}\\\code{SAMPLE}};
+  \node[state, right=of sample, fill=decfill] (idle) {\code{JOB\_IDLE\_}\\\code{TIMEOUT}};
+  \draw[flow] (none) -- node[lbl,above]{start edge} node[lbl,below]{(new frame)} (sample);
+  \draw[flow] (sample) to[bend left=25] node[lbl,above, align=center]{compare match /\\ end edge: \code{sampleBit()}} (idle);
+  \draw[flow] (idle) to[bend left=25] node[lbl,below]{next start edge} (sample);
+  \draw[flow] (idle.south) to[bend left=35] node[lbl,below]{compare match: \code{endFrame()}} (none.south);
+\end{tikzpicture}
+\caption{Jobs of the compare channel of one read out.}
+\label{fig:jobs}
+\end{figure}
+
+% ================================================================= 5
+\clearpage
+\section{Program flow}
+
+\subsection{Start up: constructor and \code{begin()}}
+
+\begin{figure}[H]
+\centering
+\resizebox{!}{0.62\textheight}{%
+\begin{tikzpicture}
+  \node[term=5cm] (s) at (0,0) {global constructors (before \code{main()})};
+  \node[proc=5.2cm] (c1) at (0,-1.4) {store pins, protocol, polarity\\ channel = next free TIM5 CCx\\ start / end trigger = RTSR / FTSR\\ (swapped with \code{invert\_clock})};
+  \node[proc=5.2cm] (c2) at (0,-3.15) {\code{main()}: \code{HAL\_Init()}, clock, \code{MX\_GPIO\_Init()} \dots\ \code{MX\_NVIC\_Init()}};
+  \node[term=3cm] (b) at (0,-4.5) {\code{readoutN.begin()}};
+  \node[dec] (d1) at (0,-6.0) {channel assigned?};
+  \node[term=2cm] (r1) at (4.4,-6.0) {return};
+  \node[dec] (d2) at (0,-8.0) {TIM5 started?};
+  \node[proc=5.4cm] (t) at (6.2,-8.0) {\code{startTimer()}: TIM5 clock on\\ PSC = $f_{TIM}$ / 10\,MHz $-$ 1\\ ARR = 0xFFFFFFFF, frozen compare\\ counter on, NVIC \code{TIM5\_IRQn}};
+  \node[proc=5.2cm] (g1) at (0,-10.0) {data pin: input, no pull};
+  \node[proc=5.2cm] (g2) at (0,-11.4) {clock pin: EXTI on the pulse start edge\\ (rising, falling with \code{invert\_clock})};
+  \node[proc=5.2cm] (g3) at (0,-12.8) {NVIC: priority, enable EXTI IRQ of the clock pin};
+  \node[term=4cm] (e) at (0,-14.1) {idle --- wait for clock edges};
+
+  \draw[flow] (s) -- (c1); \draw[flow] (c1) -- (c2); \draw[flow] (c2) -- (b);
+  \draw[flow] (b) -- (d1);
+  \draw[flow] (d1) -- node[lbl,above]{no} (r1);
+  \draw[flow] (d1) -- node[lbl,right]{yes} (d2);
+  \draw[flow] (d2) -- node[lbl,above]{no} (t);
+  \draw[flow] (d2) -- node[lbl,left, pos=0.3]{yes} (g1);
+  \draw[flow] (t.south) |- (0,-9.2);
+  \draw[flow] (g1) -- (g2); \draw[flow] (g2) -- (g3); \draw[flow] (g3) -- (e);
+\end{tikzpicture}}
+\caption{Initialisation. \code{begin()} is called once for each read out.}
+\end{figure}
+
+\subsection{Clock edge interrupt: \code{isrHandler()}}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  \node[term=4.4cm] (s) at (0,0) {EXTI clock edge\\ $\rightarrow$ \code{isrHandler()}};
+  \node[proc] (p1) at (0,-1.4) {\code{now = TIM5->CNT}\\ \footnotesize (first: exact time stamp)};
+  \node[dec] (d1) at (0,-3.0) {channel assigned?};
+  \node[term=2cm] (r1) at (4.2,-3.0) {return};
+  \node[proc] (p2) at (0,-4.6) {\code{pulse\_active} =\\ clock level XOR \code{invert\_clock}};
+  \node[dec=3.1cm] (d2) at (0,-6.5) {\code{measure\_pulse} and not \code{pulse\_active}?};
+  % end edge branch (right)
+  \node[proc=4.4cm] (pe) at (6.6,-6.5) {end edge of the 1st pulse:\\ \code{pulse\_ticks = now - pulse\_start}\\ disable end-edge trigger};
+  \node[dec] (de) at (6.6,-8.5) {\code{job == SAMPLE}?};
+  \node[sub=3.2cm] (se) at (6.6,-10.3) {\code{sampleBit()}\\ \footnotesize pulse shorter than estimate};
+  \node[term=2cm] (re) at (6.6,-11.7) {return};
+  % start edge path
+  \node[dec] (d3) at (0,-8.5) {\code{job == SAMPLE}?};
+  \node[sub=3.2cm] (sl) at (-4.6,-8.5) {\code{sampleBit()}\\ \footnotesize late: previous bit};
+  \node[dec] (d4) at (0,-10.7) {\code{receiving}?};
+  \node[proc=4.6cm] (pf) at (-5.0,-12.6) {new frame:\\ \code{idle\_ticks = now - frame\_end}\\ \code{frame\_start = now}, clear bits\\ \code{measure\_pulse = measure\_period = true}\\ enable end-edge trigger};
+  \node[dec] (d5) at (0,-12.6) {\code{measure\_period}?};
+  \node[proc=4.6cm] (pp) at (5.2,-14.2) {\code{period\_ticks = now - pulse\_start}\\ \code{idle\_timeout} = 10 $\times$ period\\ \footnotesize (100\,\textmu s \dots 5\,ms)};
+  \node[proc=5.2cm] (ps) at (0,-16.0) {\code{pulse\_start = now}\\ \code{schedule(SAMPLE, now + pulse\_ticks/2)}};
+  \node[term=2cm] (rs) at (0,-17.4) {return};
+
+  \draw[flow] (s) -- (p1); \draw[flow] (p1) -- (d1);
+  \draw[flow] (d1) -- node[lbl,above]{no} (r1);
+  \draw[flow] (d1) -- node[lbl,right]{yes} (p2);
+  \draw[flow] (p2) -- (d2);
+  \draw[flow] (d2) -- node[lbl,above]{yes} (pe);
+  \draw[flow] (pe) -- (de);
+  \draw[flow] (de) -- node[lbl,right]{yes} (se);
+  \draw[flow] (se) -- (re);
+  \draw[flow] (de.east) -- node[lbl,above]{no} ++(0.6,0) |- (re.east);
+  \draw[flow] (d2) -- node[lbl,right]{no (start edge)} (d3);
+  \draw[flow] (d3) -- node[lbl,above]{yes} (sl);
+  \draw[flow] (sl.south) |- (0,-9.6);
+  \draw[flow] (d3) -- node[lbl,right]{no} (d4);
+  \draw[flow] (d4.west) -| node[lbl,above, pos=0.25]{no} (pf.north);
+  \draw[flow] (d4) -- node[lbl,right]{yes} (d5);
+  \draw[flow] (d5.east) -| node[lbl,above, pos=0.25]{yes} (pp.north);
+  \draw[flow] (d5) -- node[lbl,right]{no} (ps);
+  \draw[flow] (pf.south) |- (ps.west);
+  \draw[flow] (pp.south) |- (ps.east);
+  \draw[flow] (ps) -- (rs);
+\end{tikzpicture}}
+\caption{Clock edge interrupt. The time stamp is taken first. Then come the end-edge
+measurement, the frame start, the period measurement and the sample point.}
+\label{fig:isr}
+\end{figure}
+
+\subsection{Timer interrupt: \code{timerIrq()} and \code{timerHandler()}}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.9\linewidth}{!}{%
+\begin{tikzpicture}
+  \node[term=4.6cm] (s) at (0,0) {TIM5 compare match\\ or forced event (EGR)};
+  \node[proc=5.4cm] (p1) at (0,-1.4) {\code{TIM5\_IRQHandler()} $\rightarrow$\\ \code{DigitalReadOut::timerIrq()}};
+  \node[proc] (p2) at (0,-2.8) {\code{pending = SR \& DIER}, $i = 0$};
+  \node[dec=3.4cm] (d1) at (0,-4.5) {$i <$ \code{instance\_count}?};
+  \node[term=2cm] (r) at (4.5,-4.5) {return};
+  \node[dec] (d2) at (0,-6.6) {CC$(i{+}1)$IF pending?};
+  \node[proc] (p3) at (0,-8.4) {clear flag (rc\_w0)\\ \code{instances[i]->timerHandler()}};
+  \node[dec=2.2cm] (d3) at (0,-10.2) {\code{job}?};
+  \node[sub=2.8cm] (sb) at (-4.6,-10.2) {\code{sampleBit()}\\ \footnotesize Fig.~\ref{fig:sample}};
+  \node[sub=2.8cm] (ef) at (4.6,-10.2) {\code{endFrame()}\\ \footnotesize Fig.~\ref{fig:sample}};
+  \node[proc=3cm] (cc) at (0,-11.9) {\code{cancelCompare()}};
+  \coordinate (m) at (0,-13.0);
+  \node[proc=2cm] (inc) at (0,-13.8) {$i$++};
+
+  \draw[flow] (s) -- (p1); \draw[flow] (p1) -- (p2); \draw[flow] (p2) -- (d1);
+  \draw[flow] (d1) -- node[lbl,above]{no} (r);
+  \draw[flow] (d1) -- node[lbl,right]{yes} (d2);
+  \draw[flow] (d2) -- node[lbl,right]{yes} (p3);
+  \draw[flow] (d2.east) -- node[lbl,above]{no} (7.2,-6.6) |- (m);
+  \draw[flow] (p3) -- (d3);
+  \draw[flow] (d3) -- node[lbl,above]{SAMPLE} (sb);
+  \draw[flow] (d3) -- node[lbl,above]{IDLE\_TIMEOUT} (ef);
+  \draw[flow] (d3) -- node[lbl,right]{NONE} (cc);
+  \draw[thick] (sb.south) |- (m);
+  \draw[thick] (ef.south) |- (m);
+  \draw[thick] (cc) -- (m);
+  \draw[flow] (m) -- (inc);
+  \draw[flow] (inc.west) -- (-7.0,-13.8) |- (d1.west);
+\end{tikzpicture}}
+\caption{TIM5 interrupt. One interrupt serves all read outs. Each pending compare flag
+is passed to the read out that owns the channel.}
+\end{figure}
+
+\subsection{Bit sampling and frame end}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  % sampleBit
+  \node[term=3cm] (s) at (0,0) {\code{sampleBit()}};
+  \node[proc] (p1) at (0,-1.4) {\code{bit} = data pin level\\ XOR \code{invert\_data}};
+  \node[dec] (d1) at (0,-3.2) {\code{bit\_count} $<$ 64?};
+  \node[proc] (p2) at (0,-5.0) {if bit: \code{frame\_bits |= 1 << bit\_count}\\ \code{bit\_count++} \footnotesize (LSB first)};
+  \node[proc=2.8cm] (p3) at (4.0,-3.2) {\code{bit\_overflow = true}};
+  \node[proc] (p4) at (0,-6.8) {\code{schedule(IDLE\_TIMEOUT,}\\ \code{pulse\_start + idle\_timeout\_ticks)}};
+  \node[term=2cm] (e) at (0,-8.1) {return};
+  \draw[flow] (s) -- (p1); \draw[flow] (p1) -- (d1);
+  \draw[flow] (d1) -- node[lbl,right]{yes} (p2);
+  \draw[flow] (d1) -- node[lbl,above]{no} (p3);
+  \draw[flow] (p2) -- (p4);
+  \draw[flow] (p3.south) |- (0,-5.9);
+  \draw[flow] (p4) -- (e);
+
+  % endFrame
+  \begin{scope}[xshift=9.6cm]
+  \node[term=3cm] (s) at (0,0) {\code{endFrame()}};
+  \node[proc] (p1) at (0,-1.4) {\code{cancelCompare()}\\ \code{receiving = false}};
+  \node[dec] (d1) at (0,-3.2) {\code{measure\_pulse} still set?};
+  \node[proc=2.8cm] (p2) at (4.1,-3.2) {disable end-edge trigger (1-pulse frame)};
+  \node[proc=4.8cm] (p3) at (0,-5.6) {\code{frame\_end = pulse\_start + pulse\_ticks}\\ \code{frame\_ticks = frame\_end - frame\_start}};
+  \node[dec=3.1cm] (d2) at (0,-7.8) {no overflow and \code{decode(bit\_count)}?};
+  \node[proc] (p4) at (0,-9.9) {\code{frame\_count++}\\ \code{last\_frame\_ms = HAL\_GetTick()}};
+  \node[proc=2.6cm] (p5) at (4.1,-7.8) {\code{error\_count++}};
+  \node[term=2cm] (e) at (0,-11.3) {return};
+  \draw[flow] (s) -- (p1); \draw[flow] (p1) -- (d1);
+  \draw[flow] (d1) -- node[lbl,above]{yes} (p2);
+  \draw[flow] (d1) -- node[lbl,left, pos=0.3]{no} (p3);
+  \draw[flow] (p2.south) |- (0,-4.4);
+  \draw[flow] (p3) -- (d2);
+  \draw[flow] (d2) -- node[lbl,right]{yes} (p4);
+  \draw[flow] (d2) -- node[lbl,above]{no} (p5);
+  \draw[flow] (p4) -- (e);
+  \draw[flow] (p5.south) |- (e.east);
+  \end{scope}
+\end{tikzpicture}}
+\caption{Left: storing a bit. Right: the idle timeout ends the frame.}
+\label{fig:sample}
+\end{figure}
+
+\subsection{Scheduling a compare event: \code{schedule()}}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \node[term=4.2cm] (s) at (0,0) {\code{schedule(job, at\_count)}};
+  \node[proc=5.4cm] (p1) at (0,-1.5) {\code{job} = new job, \code{CCRx = at\_count}\\ clear CCxIF, enable CCxIE};
+  \node[dec=3.2cm] (d1) at (0,-3.4) {\code{(int32)(at\_count - CNT)} $\le$ 0?};
+  \node[proc=3.4cm] (p2) at (5.4,-3.4) {\code{EGR = CCxG}\\ \footnotesize force the event now};
+  \node[term=2cm] (e) at (0,-5.2) {return};
+  \draw[flow] (s) -- (p1); \draw[flow] (p1) -- (d1);
+  \draw[flow] (d1) -- node[lbl,above]{yes (time passed)} (p2);
+  \draw[flow] (d1) -- node[lbl,right]{no} (e);
+  \draw[flow] (p2.south) |- (e.east);
+\end{tikzpicture}
+\caption{If the compare time is already past (interrupt latency), the counter would not
+reach it again until it wraps after 429\,s. So the event is forced in software.}
+\end{figure}
+
+\subsection{Decoding: \code{decode()}}
+
+\begin{figure}[H]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  \node[term=3.4cm] (s) at (0,0) {\code{decode(bits)}};
+  \node[dec] (d1) at (0,-1.8) {protocol == AUTO?};
+  \node[dec=3.0cm] (d2) at (5.6,-1.8) {bits = 24, 48 or 52?};
+  \node[term=2.8cm] (rf) at (10.4,-1.8) {return false};
+  \node[proc=3.6cm] (pa) at (5.6,-3.9) {format from bit count};
+  \node[proc=3.6cm] (pp) at (0,-3.9) {format = protocol};
+  \coordinate (m) at (0,-4.9);
+  \node[dec=2.4cm] (d3) at (0,-6.3) {format?};
+  \node[proc=4.4cm] (a) at (-5.4,-8.9) {\textbf{24 bit} (bits = 24)\\ value = bits 0 \dots 19\\ bit 20: negative\\ bit 23: inch\\ nm = value $\times$ 10000 (0.01\,mm)\\ or $\times$ 12700 (0.0005\,in)};
+  \node[proc=4.4cm] (b) at (0,-8.9) {\textbf{48 bit} (bits = 48)\\ rel = bits 24 \dots 47\\ sign extend 24 bit\\ nm = rel $\times$ 25\,400\,000 / 20480};
+  \node[proc=4.6cm] (c) at (5.6,-8.9) {\textbf{Digimatic} (bits = 52)\\ d1 \dots d4 = F, d5 = 0 / 8\\ d6 \dots d11 BCD $\le$ 9\\ d12 point $\le$ 5, d13 unit 0 / 1\\ nm = number $\times$ $10^6$ (mm)\\ or $\times$ 25.4$\cdot10^6$ (in) / $10^{d12}$};
+  \node[dec=2.6cm] (d4) at (0,-12.0) {valid?};
+  \node[proc=4.6cm] (ok) at (0,-13.8) {\code{position\_nm} (clamped to int32)\\ \code{inch\_mode}, \code{frame\_protocol}};
+  \node[term=2.6cm] (rt) at (0,-15.1) {return true};
+  \node[term=2.8cm] (rf2) at (5.6,-12.0) {return false};
+
+  \draw[flow] (s) -- (d1);
+  \draw[flow] (d1) -- node[lbl,above]{yes} (d2);
+  \draw[flow] (d2) -- node[lbl,above]{no} (rf);
+  \draw[flow] (d2) -- node[lbl,right]{yes} (pa);
+  \draw[flow] (d1) -- node[lbl,right]{no} (pp);
+  \draw[thick] (pp) -- (m);
+  \draw[thick] (pa.south) |- (m);
+  \draw[flow] (m) -- (d3);
+  \draw[flow] (d3.west) -| node[lbl,above,pos=0.3]{24 bit} (a.north);
+  \draw[flow] (d3) -- node[lbl,right]{48 bit} (b);
+  \draw[flow] (d3.east) -| node[lbl,above,pos=0.3]{Digimatic} (c.north);
+  \draw[thick] (a.south) |- (0,-10.8);
+  \draw[thick] (c.south) |- (0,-10.8);
+  \draw[flow] (b) -- (d4);
+  \draw[flow] (d4) -- node[lbl,above]{no} (rf2);
+  \draw[flow] (d4) -- node[lbl,right]{yes} (ok);
+  \draw[flow] (ok) -- (rt);
+\end{tikzpicture}}
+\caption{Protocol selection and decoding. A wrong bit count or invalid content counts as
+an error frame.}
+\end{figure}
+
+% ================================================================= 6
+\section{Protocols}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l c X@{}}
+\toprule
+Protocol & Bits & Format (all bits LSB first) \\
+\midrule
+\code{DRO\_PROTOCOL\_24BIT} & 24 & Cheap calipers (default). Bits 0--19 absolute value, bit 20 sign (1 = negative), bit 23 unit (1 = inch). Resolution 0.01\,mm or 0.0005\,in. \\
+\code{DRO\_PROTOCOL\_48BIT} & 48 & Older scales (``BIN6''). Two 24-bit two's complement words: absolute position, then relative (displayed) position. 20480 counts per inch. The relative word is used. \\
+\code{DRO\_PROTOCOL\_DIGIMATIC} & 52 & Mitutoyo Digimatic. 13 nibbles: d1--d4 = F, d5 sign (0 / 8), d6--d11 six BCD digits (most significant first), d12 decimal point position (0--5), d13 unit (0 = mm, 1 = inch). The REQ line of the gauge must be held active in hardware, because the class has no output pin. \\
+\code{DRO\_PROTOCOL\_AUTO} & -- & The bit count of each frame selects one of the three formats above. \\
+\bottomrule
+\end{tabularx}
+\caption{Supported frame formats. Scales where the host drives the clock (e.g.
+iGaging) cannot be read, because the clock pin is an input only.}
+\end{table}
+
+Positions are stored internally in nanometres (\code{int32\_t}, $\pm$2.1\,m). This
+keeps the inch resolutions exact (0.0005\,in = 12\,700\,nm) without floating point.
+
+% ================================================================= 7
+\section{Public interface}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{6.3cm} X@{}}
+\toprule
+Method & Description \\
+\midrule
+\code{DigitalReadOut(data\_port, data\_pin, clock\_port, clock\_pin, protocol = 24BIT, invert\_clock = false, invert\_data = false)} & Stores the configuration and takes the next TIM5 channel. No hardware access. \\
+\code{void begin()} & Sets up the pins, EXTI and NVIC, and TIM5 on the first call. Call after \code{MX\_GPIO\_Init()}. \\
+\code{void isrHandler()} & Call from \code{HAL\_GPIO\_EXTI\_Callback()} for the clock pin. \\
+\code{void timerHandler()}, \code{static void timerIrq()} & TIM5 compare handling. \code{timerIrq()} is called by \code{TIM5\_IRQHandler()}. \\
+\code{bool isConnected()} & True if a valid frame came within the last 1\,s. \\
+\code{int32\_t getPositionNm()} / \code{getPositionUm()} & Position relative to \code{setZero()}. \\
+\code{void setZero()} & The current position becomes 0. \\
+\code{bool isInch()} & The scale shows inch. \\
+\code{DroProtocol getProtocol()} & Protocol of the last valid frame (useful with AUTO). \\
+\code{uint32\_t getClockHz()}, \code{getPulseNs()} & Clock frequency and pulse length measured at the last frame start. \\
+\code{uint32\_t getFrameUs()}, \code{getIdleUs()} & Transmission duration and idle duration between frames. \\
+\code{uint32\_t getFrameCount()}, \code{getErrorCount()} & Valid frames and rejected frames. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================= 8
+\section{Configuration constants}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+Constant & Value & Meaning \\
+\midrule
+\code{DRO\_MAX\_READOUTS} & 3 & Read outs (TIM5 channels). Up to 4 are possible. \\
+\code{DRO\_TIMER\_HZ} & 10\,MHz & TIM5 tick rate, 0.1\,\textmu s resolution. \\
+\code{DRO\_DEFAULT\_PULSE\_US} & 50\,\textmu s & Pulse length estimate until the first measurement. \\
+\code{DRO\_DEFAULT\_IDLE\_US} & 2\,ms & Idle timeout until the first period measurement. \\
+\code{DRO\_IDLE\_PERIODS} & 10 & Clock periods without a pulse that end a frame. \\
+\code{DRO\_IDLE\_MIN\_US} / \code{MAX\_US} & 100\,\textmu s / 5\,ms & Limits of the idle timeout. \\
+\code{DRO\_TIMEOUT\_MS} & 1000\,ms & No valid frame for this long: \code{isConnected()} returns false. \\
+\code{DRO\_IRQ\_PRIORITY} & 0 & EXTI and TIM5 priority. Both are equal, so they never interrupt each other. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ================================================================= 9
+\section{Integration and notes}
+
+\paragraph{Integration in \code{main.cpp}}
+\begin{enumerate}
+  \item Global objects: \code{DigitalReadOut readout1(DRO\_1\_D\_GPIO\_Port, DRO\_1\_D\_Pin, DRO\_1\_CL\_GPIO\_Port, DRO\_1\_CL\_Pin);}
+        and the same for readouts 2 and 3.
+  \item After \code{MX\_GPIO\_Init()} (USER CODE 2): \code{readout1.begin();} \dots
+  \item \code{HAL\_GPIO\_EXTI\_Callback()}: \code{case DRO\_1\_CL\_Pin: readout1.isrHandler(); break;} \dots
+  \item Do not enable TIM5 in CubeMX. Its IRQ handler is in \code{digital\_read\_out.cpp}.
+\end{enumerate}
+
+\paragraph{Concurrency.} The EXTI and TIM5 interrupts run at the same priority, so the
+receiver state is only changed by code that cannot be interrupted by the other part.
+The main loop only reads 32-bit results, which are atomic on the Cortex-M4.
+\code{setZero()} writes only \code{zero\_offset\_nm}.
+
+\paragraph{Interrupt latency.} The project uses \code{NVIC\_PRIORITYGROUP\_0}, so no
+interrupt can preempt another. A long USB, ADC or DMA interrupt can delay a sample
+point. At a clock of about 77\,kHz, 50\,\% of the pulse leaves roughly $\pm$3\,\textmu s
+of margin. If read errors show up (\code{getErrorCount()}), switch to priority group 4
+and give EXTI9\_5 and TIM5 a higher preemption priority than USB, ADC and DMA.
+
+\paragraph{Polarity.} Depending on the LM324 circuit, the signals may arrive inverted.
+Check with an oscilloscope which phase of the clock is the pulse at the MCU pin, then
+set \code{invert\_clock} and \code{invert\_data} to match.
+
+\paragraph{Start up.} The frame that is in progress when \code{begin()} runs is
+incomplete and is counted as one error.
+
+\end{document}
