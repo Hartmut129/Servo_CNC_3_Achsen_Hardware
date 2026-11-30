@@ -16,6 +16,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/encoder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/gpio.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/iwdg.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/lcd_text.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/main.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/menu.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/motion_estimator.cpp"

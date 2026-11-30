@@ -13,6 +13,7 @@
 extern "C"{
 #include "ILI9341_Driver.h"
 }
+#include "lcd_text.hpp"
 
 // display
 #define MENU_LCD_ROTATION	1			// landscape 320 x 240 (3: rotated by 180 degree)
@@ -21,17 +22,30 @@ extern "C"{
 #define MENU_LCD_WIDTH		320
 #define MENU_LCD_HEIGHT		240
 #define MENU_LINE_CHARS		(MENU_LCD_WIDTH / MENU_CHAR_W)
-// ILI9341_Draw_String wraps when x + 16 > width: characters that fit from LABEL_X
-#define MENU_FOOTER_CHARS	((MENU_LCD_WIDTH - 2 * MENU_CHAR_W - LABEL_X) / MENU_CHAR_W + 1)
-#define TITLE_X				8
-#define TITLE_Y				6
-#define HEADER_H			28			// title bar
-#define ROW_Y0				34			// first data row
-#define ROW_PITCH			18			// 16 pixel font + 2 pixel gap
-#define LABEL_X				8
-#define VALUE_X				(MENU_LCD_WIDTH - LABEL_X - (MENU_VALUE_CHARS - 1) * MENU_CHAR_W)
-#define FOOTER_Y			222
+
+// layout: border around everything, title bar and key help in the font size
+#define MENU_BORDER			5			// pixels free at every edge
+#define CONTENT_W			(MENU_LCD_WIDTH - 2 * MENU_BORDER)
+#define HEADER_H			28			// title bar (full width, text inside the border)
+#define TITLE_Y				((HEADER_H - LCD_FONT_H) / 2)
+#define FOOTER_Y			(MENU_LCD_HEIGHT - MENU_BORDER - LCD_FONT_H)
+#define FOOTER_CHARS		(CONTENT_W / LCD_FONT_W)
+#define TITLE_CHARS			(CONTENT_W / LCD_FONT_W)
+#define ROWS_TOP			(HEADER_H + MENU_BORDER)
+#define ROWS_BOTTOM			(FOOTER_Y - MENU_BORDER)	// first pixel below the data rows
+
+// scaling of the data rows
+#define LABEL_GAP_CHARS		1			// between label and value
+#define VALUE_SPARE_CHARS	2			// room for longer values (sign, digits)
+#define VALUE_MIN_CHARS		8
+#define CHAR_ASPECT			(LCD_FONT_H / LCD_FONT_W)	// cell height = 2 x width like the font
+#define ROW_FILL_PERCENT	85			// character height in percent of the row pitch
+#define PERCENT_INT			100
+#define CHAR_W_MIN			6			// smallest readable cell (6 x 12)
+#define CHAR_W_MAX			26			// largest cell (26 x 52)
+#define CLEAR_BAND_LINES	24			// screen lines cleared per update() call (~11 ms)
 #define MENU_REFRESH_MS		250			// value refresh interval
+#define MENU_SCROLL_DIRECTION	(-1)	// encoder detents -> screen steps (-1: reversed)
 
 // splash screen (from the signal generator menu)
 #define SPLASH_FRAME		4			// yellow frame inset
@@ -132,6 +146,18 @@ static void lcd_text_centered(unsigned int y, unsigned int color, unsigned int b
 		length = MENU_LINE_CHARS;
 	// left edge so that the text is in the middle of the display
 	lcd_text((MENU_LCD_WIDTH - length * MENU_CHAR_W) / 2, y, color, background, text, length);
+}
+//-----------------------------------------------------------------------------------------
+/**
+ * @brief  Skips the leading blanks of a right aligned value.
+ * @param  text  null terminated text
+ * @return pointer to the first character that is not a blank
+ */
+static const char* skip_blanks(const char* text)
+{
+	while (*text == ' ')
+		text++;
+	return text;
 }
 //-----------------------------------------------------------------------------------------
 /**
@@ -263,8 +289,14 @@ Menu::Menu(Roatry_Encoder& knob, PushButton& back_button,
 	page = 0;
 	draw_step = DRAW_SPLASH;
 	splash_start = 0;
+	clear_y = 0;
 	draw_row = 0;
 	row_count = 0;
+	label_chars = 0;
+	value_chars = 0;
+	char_w = LCD_FONT_W;
+	char_h = LCD_FONT_H;
+	row_pitch = 0;
 	last_refresh = 0;
 }
 //-----------------------------------------------------------------------------------------
@@ -335,7 +367,8 @@ void Menu::update(){
  *         Both directions wrap around.
  */
 void Menu::handleInput(){
-	int32_t detents = knob.getDelta();
+	// turning direction of the knob mapped to the scroll direction of the menu
+	int32_t detents = knob.getDelta() * MENU_SCROLL_DIRECTION;
 	bool enter = knob.buttonPressed();
 	bool leave = back_button.pressed();
 
@@ -377,6 +410,7 @@ void Menu::showPage(uint8_t new_screen, uint8_t new_page){
 	screen = new_screen;
 	page = new_page;
 	draw_step = DRAW_CLEAR;
+	clear_y = 0;
 	draw_row = 0;
 	row_count = 0;
 }
@@ -401,9 +435,10 @@ uint8_t Menu::pageCount(uint8_t screen_index){
 //-----------------------------------------------------------------------------------------
 /**
  * @brief  Draws the next part of the page, at most one row per call.
- * @details DRAW_CLEAR   background
+ * @details DRAW_CLEAR   background below the title bar, CLEAR_BAND_LINES per call
+ *         DRAW_LAYOUT  character size and positions of the data rows (computeLayout())
  *         DRAW_TITLE   blue title bar with name and screen number
- *         DRAW_LABELS  one label per call, counts the rows of the page
+ *         DRAW_LABELS  one label per call
  *         DRAW_FOOTER  key help
  *         DRAW_VALUES  one value per call
  *         DRAW_IDLE    waits MENU_REFRESH_MS, then DRAW_VALUES again
@@ -412,29 +447,52 @@ void Menu::drawStep(){
 	char label[MENU_LABEL_CHARS];
 	char value[MENU_VALUE_CHARS];
 	char title[MENU_TITLE_CHARS];
+	char counter[MENU_TITLE_CHARS];
+	char field[MENU_VALUE_CHARS];
 
 	switch (draw_step){
-		case DRAW_CLEAR:
-			ILI9341_Fill_Screen(COLOUR_BACKGROUND);
+		case DRAW_CLEAR: {
+			// below the title bar in bands, so no call blocks the main loop for long
+			if (clear_y < HEADER_H)
+				clear_y = HEADER_H;
+			uint16_t lines = CLEAR_BAND_LINES;
+			if (clear_y + lines > MENU_LCD_HEIGHT)
+				lines = MENU_LCD_HEIGHT - clear_y;
+			lcd_text_fill(0, clear_y, MENU_LCD_WIDTH, lines, COLOUR_BACKGROUND);
+			clear_y += lines;
+			if (clear_y >= MENU_LCD_HEIGHT)
+				draw_step = DRAW_LAYOUT;
+			break;
+		}
+
+		case DRAW_LAYOUT:
+			computeLayout();
 			draw_step = DRAW_TITLE;
 			break;
 
-		case DRAW_TITLE:
+		case DRAW_TITLE: {
 			pageTitle(title);
-			ILI9341_Draw_Filled_Rectangle(COLOUR_HEADER, 0, 0, MENU_LCD_WIDTH - 1, HEADER_H - 1);
-			ILI9341_Draw_String(TITLE_X, TITLE_Y, COLOUR_TITLE, COLOUR_HEADER, title, MENU_FONT);
+			snprintf(counter, sizeof(counter), "%d/%d", screen + 1, SCREEN_COUNT);
+			uint8_t counter_chars = strlen(counter);
+			lcd_text_fill(0, 0, MENU_LCD_WIDTH, HEADER_H, COLOUR_HEADER);
+			lcd_text_draw(MENU_BORDER, TITLE_Y, title, TITLE_CHARS - counter_chars - LABEL_GAP_CHARS,
+						  LCD_FONT_W, LCD_FONT_H, COLOUR_TITLE, COLOUR_HEADER);
+			// screen number right aligned at the border
+			lcd_text_draw(MENU_LCD_WIDTH - MENU_BORDER - counter_chars * LCD_FONT_W, TITLE_Y, counter,
+						  counter_chars, LCD_FONT_W, LCD_FONT_H, COLOUR_TITLE, COLOUR_HEADER);
 			draw_step = DRAW_LABELS;
 			draw_row = 0;
 			break;
+		}
 
 		case DRAW_LABELS:
-			if (draw_row >= MENU_ROWS || !rowText(draw_row, label, value)){
-				row_count = draw_row;
+			if (draw_row >= row_count){
 				draw_step = DRAW_FOOTER;
 				break;
 			}
-			ILI9341_Draw_String(LABEL_X, ROW_Y0 + draw_row * ROW_PITCH, COLOUR_LABEL,
-								COLOUR_BACKGROUND, label, MENU_FONT);
+			rowText(draw_row, label, value);
+			lcd_text_draw(MENU_BORDER, rowY(draw_row), label, label_chars, char_w, char_h,
+						  COLOUR_LABEL, COLOUR_BACKGROUND);
 			draw_row++;
 			break;
 
@@ -445,7 +503,8 @@ void Menu::drawStep(){
 				strcpy(title, "Enc: screen");
 			else
 				strcpy(title, "Enc: page     SW1: back");
-			lcd_text(LABEL_X, FOOTER_Y, COLOUR_FOOTER, COLOUR_BACKGROUND, title, MENU_FOOTER_CHARS);
+			lcd_text_draw(MENU_BORDER, FOOTER_Y, title, FOOTER_CHARS, LCD_FONT_W, LCD_FONT_H,
+						  COLOUR_FOOTER, COLOUR_BACKGROUND);
 			draw_step = DRAW_VALUES;
 			draw_row = 0;
 			break;
@@ -457,8 +516,17 @@ void Menu::drawStep(){
 				break;
 			}
 			rowText(draw_row, label, value);
-			ILI9341_Draw_String(VALUE_X, ROW_Y0 + draw_row * ROW_PITCH, COLOUR_VALUE,
-								COLOUR_BACKGROUND, value, MENU_FONT);
+			{
+				const char* text = skip_blanks(value);
+				if (strlen(text) > value_chars){
+					showPage(screen, page);		// value outgrew its field: lay the page out again
+					break;
+				}
+				// right aligned in the value field, the field ends at the right border
+				snprintf(field, sizeof(field), "%*s", value_chars, text);
+				lcd_text_draw(MENU_LCD_WIDTH - MENU_BORDER - value_chars * char_w, rowY(draw_row),
+							  field, value_chars, char_w, char_h, COLOUR_VALUE, COLOUR_BACKGROUND);
+			}
 			draw_row++;
 			break;
 
@@ -472,7 +540,72 @@ void Menu::drawStep(){
 }
 //-----------------------------------------------------------------------------------------
 /**
- * @brief  Title of the current page: name, submenu name and screen number.
+ * @brief  Character size and row positions of the data rows of the current page.
+ * @details Counts the rows and measures the longest label and value (without the padding
+ *         blanks). Columns = label + gap + value field (longest value + spare, at least
+ *         VALUE_MIN_CHARS). The cell width is the largest that fits
+ *           - the columns into the content width (display minus 2 borders) and
+ *           - a cell height of ROW_FILL_PERCENT of the row pitch (rows spread evenly over
+ *             the space between title bar and key help),
+ *         limited to CHAR_W_MIN ... CHAR_W_MAX; the height is CHAR_ASPECT x the width.
+ */
+void Menu::computeLayout(){
+	char label[MENU_LABEL_CHARS];
+	char value[MENU_VALUE_CHARS];
+	uint8_t longest_value = 0;
+
+	label_chars = 0;
+	row_count = 0;
+	while (row_count < MENU_ROWS && rowText(row_count, label, value)){
+		uint8_t label_length = strlen(label);
+		uint8_t value_length = strlen(skip_blanks(value));
+		if (label_length > label_chars)
+			label_chars = label_length;
+		if (value_length > longest_value)
+			longest_value = value_length;
+		row_count++;
+	}
+
+	value_chars = longest_value + VALUE_SPARE_CHARS;
+	if (value_chars < VALUE_MIN_CHARS)
+		value_chars = VALUE_MIN_CHARS;
+	if (value_chars > MENU_VALUE_CHARS - 1)
+		value_chars = MENU_VALUE_CHARS - 1;
+
+	uint8_t rows = row_count;
+	if (rows == 0)
+		rows = 1;
+	row_pitch = (ROWS_BOTTOM - ROWS_TOP) / rows;
+
+	// widest cell that fits the columns into the content width
+	uint16_t columns = label_chars + LABEL_GAP_CHARS + value_chars;
+	uint16_t width_limit = CONTENT_W / columns;
+	// widest cell whose height (CHAR_ASPECT x width) fills ROW_FILL_PERCENT of the pitch
+	uint16_t height_limit = (uint32_t)row_pitch * ROW_FILL_PERCENT / PERCENT_INT / CHAR_ASPECT;
+
+	uint16_t width = width_limit;
+	if (height_limit < width)
+		width = height_limit;
+	if (width > CHAR_W_MAX)
+		width = CHAR_W_MAX;
+	if (width < CHAR_W_MIN)
+		width = CHAR_W_MIN;
+	char_w = (uint8_t)width;
+	char_h = (uint8_t)(width * CHAR_ASPECT);
+}
+//-----------------------------------------------------------------------------------------
+/**
+ * @brief  Top pixel row of a data row: rows spread evenly, characters centered in the pitch.
+ * @param  row  0 ... row_count - 1
+ * @return y in pixels
+ */
+uint16_t Menu::rowY(uint8_t row){
+	return ROWS_TOP + row * row_pitch + (row_pitch - char_h) / 2;
+}
+//-----------------------------------------------------------------------------------------
+/**
+ * @brief  Title of the current page: name and submenu name (the screen number is drawn
+ *         separately at the right end of the title bar).
  * @param  title  result, MENU_TITLE_CHARS characters
  */
 void Menu::pageTitle(char* title){
@@ -480,18 +613,16 @@ void Menu::pageTitle(char* title){
 	static const char* const observer_pages[OBSERVER_PAGES] = { "", " > Uncertainty", " > Prediction", " > Model" };
 
 	if (screen == SCREEN_POSITIONS){
-		snprintf(title, MENU_TITLE_CHARS, "Positions                   %d/%d", screen + 1, SCREEN_COUNT);
+		strcpy(title, "Positions");
 		return;
 	}
 	if (screen <= SCREEN_AXIS_Z){
 		uint8_t axis = screen - SCREEN_AXIS_X;
-		snprintf(title, MENU_TITLE_CHARS, "Axis %c%-22s %d/%d", axis_name[axis], axis_pages[page],
-				 screen + 1, SCREEN_COUNT);
+		snprintf(title, MENU_TITLE_CHARS, "Axis %c%s", axis_name[axis], axis_pages[page]);
 		return;
 	}
 	uint8_t axis = screen - SCREEN_OBSERVER_X;
-	snprintf(title, MENU_TITLE_CHARS, "Observer %c%-18s %d/%d", axis_name[axis], observer_pages[page],
-			 screen + 1, SCREEN_COUNT);
+	snprintf(title, MENU_TITLE_CHARS, "Observer %c%s", axis_name[axis], observer_pages[page]);
 }
 //-----------------------------------------------------------------------------------------
 /**

@@ -23,10 +23,14 @@
  *
  *  start: splash screen for MENU_SPLASH_MS (not blocking), then screen 1
  *
- *  drawing: the display driver sends every pixel over blocking SPI (~10 ms per row), so
- *  update() draws at most one row per call: after a screen change first the background,
- *  title and labels, then the values; the values are refreshed every MENU_REFRESH_MS.
- *  The main loop stays responsive (e.g. for the 10 ms control period).
+ *  layout: 5 px border; title bar and key help in the 8 x 16 font, the data rows are
+ *  scaled (lcd_text.hpp) so they fill the space between: the character size follows
+ *  from the longest label + value and the number of rows of the page (three position
+ *  rows get 25 x 50 pixel characters). A value that outgrows its field re-lays the page.
+ *
+ *  drawing: update() draws at most one row per call (up to ~25 ms for the largest
+ *  characters): after a screen change the background, title, labels, then the values;
+ *  the values are refreshed every MENU_REFRESH_MS. The main loop stays responsive.
  */
 
 #ifndef INC_MENU_HPP_
@@ -75,7 +79,7 @@ private:
 	};
 	enum AxisPage { AXIS_MAIN, AXIS_SIGNAL, AXIS_PAGES };
 	enum ObserverPage { OBSERVER_MAIN, OBSERVER_UNCERTAINTY, OBSERVER_PREDICTION, OBSERVER_MODEL, OBSERVER_PAGES };
-	enum DrawStep { DRAW_SPLASH, DRAW_CLEAR, DRAW_TITLE, DRAW_LABELS, DRAW_FOOTER, DRAW_VALUES, DRAW_IDLE };
+	enum DrawStep { DRAW_SPLASH, DRAW_CLEAR, DRAW_LAYOUT, DRAW_TITLE, DRAW_LABELS, DRAW_FOOTER, DRAW_VALUES, DRAW_IDLE };
 
 	Roatry_Encoder& knob;			// screen / page selection, SW6: enter
 	PushButton& back_button;		// SW1: leave the submenus
@@ -85,8 +89,14 @@ private:
 	uint8_t screen;					// Screen
 	uint8_t page;					// 0: the screen itself, 1 ...: submenu pages
 	DrawStep draw_step;
+	uint16_t clear_y;				// next band to clear in DRAW_CLEAR
 	uint8_t draw_row;				// next row to draw in DRAW_LABELS / DRAW_VALUES
 	uint8_t row_count;				// rows of the current page
+	uint8_t label_chars;			// layout of the data rows, set by computeLayout()
+	uint8_t value_chars;			// value field width in characters
+	uint8_t char_w;					// character cell of the data rows in pixels
+	uint8_t char_h;
+	uint16_t row_pitch;				// pixels from one row to the next
 	uint32_t last_refresh;			// HAL_GetTick() of the last value refresh
 	uint32_t splash_start;			// HAL_GetTick() when the splash screen was drawn
 
@@ -94,6 +104,8 @@ private:
 	void handleInput();
 	void showPage(uint8_t new_screen, uint8_t new_page);
 	void drawStep();
+	void computeLayout();
+	uint16_t rowY(uint8_t row);
 	uint8_t pageCount(uint8_t screen_index);
 	void pageTitle(char* title);
 	bool rowText(uint8_t row, char* label, char* value);
